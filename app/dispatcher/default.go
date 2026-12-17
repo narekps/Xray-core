@@ -436,6 +436,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	ob := outbounds[len(outbounds)-1]
 
 	var handler outbound.Handler
+	var observer *session.FlowObserver
 
 	routingLink := routing_session.AsRoutingContext(ctx)
 	inTag := routingLink.GetInboundTag()
@@ -457,6 +458,12 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 			outTag := route.GetOutboundTag()
 			if h := d.ohm.GetHandler(outTag); h != nil {
 				isPickRoute = 2
+				if source, ok := route.(interface{ FlowObserver() *session.FlowObserver }); ok && destination.Network == net.Network_TCP {
+					// The mux transport carries multiple requests on a single connection.
+					if ob.Target.Address != net.DomainAddress("v1.mux.cool") {
+						observer = source.FlowObserver()
+					}
+				}
 				if route.GetRuleTag() == "" {
 					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
 				} else {
@@ -504,5 +511,5 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		log.Record(accessMessage)
 	}
 
-	handler.Dispatch(ctx, link)
+	handler.Dispatch(session.ContextWithFlow(ctx, observer, ob.Tag), link)
 }

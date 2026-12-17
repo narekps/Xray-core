@@ -237,6 +237,9 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	}
 out:
 	err := h.proxy.Process(ctx, link, h)
+	if flow := session.FlowFromContext(ctx, h.tag); flow != nil {
+		flow.Finish(err)
+	}
 	var errC error
 	if err != nil {
 		errC = errors.Cause(err)

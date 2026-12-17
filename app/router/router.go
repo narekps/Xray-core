@@ -9,6 +9,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
@@ -18,6 +19,8 @@ import (
 
 // Router is an implementation of routing.Router.
 type Router struct {
+	flowBalancer   string
+	flows          *session.FlowObserver
 	domainStrategy Config_DomainStrategy
 	rules          atomic.Pointer[[]*Rule]
 	script         *scriptEngine
@@ -33,6 +36,7 @@ type Router struct {
 // Route is an implementation of routing.Route.
 type Route struct {
 	routing.Context
+	flows             *session.FlowObserver
 	outboundGroupTags []string
 	outboundTag       string
 	ruleTag           string
@@ -59,6 +63,20 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 	return r.ReloadRules(config, false)
 }
 
+// SetFlowSink configures TCP observation for one balancer before Start.
+// Passing nil disables observation.
+func (r *Router) SetFlowSink(balancer string, sink session.FlowSink) error {
+	if _, ok := (*r.balancers.Load())[balancer]; !ok {
+		return errors.New("unknown balancer ", balancer)
+	}
+	r.flowBalancer = balancer
+	r.flows = session.NewFlowObserver(sink)
+	return nil
+}
+
+// FlowObserver is present only on routes selected by the observed balancer.
+func (r *Route) FlowObserver() *session.FlowObserver { return r.flows }
+
 // PickRoute implements routing.Router.
 func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if r.script != nil {
@@ -77,7 +95,11 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if rule.Webhook != nil {
 		rule.Webhook.Fire(originalCtx, tag)
 	}
-	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}, nil
+	route := &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}
+	if r.flows != nil && rule.Balancer != nil && rule.Balancer == (*r.balancers.Load())[r.flowBalancer] {
+		route.flows = r.flows
+	}
+	return route, nil
 }
 
 // AddRule implements routing.Router.

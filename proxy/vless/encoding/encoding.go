@@ -174,9 +174,14 @@ func DecodeResponseHeader(reader io.Reader, request *protocol.RequestHeader) (*A
 
 // XtlsRead can switch to splice copy
 func XtlsRead(reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer, conn net.Conn, trafficState *proxy.TrafficState, isUplink bool, ctx context.Context) error {
+	observer, _ := reader.(interface{ PendingFlowReply() bool })
 	err := func() error {
 		for {
-			if isUplink && trafficState.Inbound.UplinkReaderDirectCopy || !isUplink && trafficState.Outbound.DownlinkReaderDirectCopy {
+			direct := isUplink && trafficState.Inbound.UplinkReaderDirectCopy || !isUplink && trafficState.Outbound.DownlinkReaderDirectCopy
+			// An empty Direct block may precede the first payload. VisionReader
+			// already reads and counts raw bytes, so let it deliver that buffer
+			// before handing the remaining stream to the fast path.
+			if direct && (observer == nil || !observer.PendingFlowReply()) {
 				var writerConn net.Conn
 				var inTimer *signal.ActivityTimer
 				if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {

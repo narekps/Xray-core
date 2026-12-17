@@ -176,6 +176,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		for {
 			connTime := <-h.preConns
 			if connTime == nil {
+				// Closing the pool cancels the wait even if the caller is still live.
+				if flow := session.FlowFromContext(ctx, ob.Tag); flow != nil {
+					flow.Finish(context.Canceled)
+				}
 				return errors.New("closed handler")
 			}
 			if time.Now().Before(connTime.Expire) {
@@ -297,6 +301,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
 
+	flow := session.FlowFromContext(ctx, ob.Tag)
 	clientReader := link.Reader // .(*pipe.Reader)
 	clientWriter := link.Writer // .(*pipe.Writer)
 	trafficState := proxy.NewTrafficState(account.ID.Bytes())
@@ -319,10 +324,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
 			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
 		}
+		var initialPayload bool
 		timeoutReader, ok := clientReader.(buf.TimeoutReader)
 		if ok {
 			multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
 			if err1 == nil {
+				initialPayload = flow != nil && !multiBuffer.IsEmpty()
 				if err := serverWriter.WriteMultiBuffer(multiBuffer); err != nil {
 					return err // ...
 				}
@@ -341,6 +348,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		// Flush; bufferWriter.WriteMultiBuffer now is bufferWriter.writer.WriteMultiBuffer
 		if err := bufferWriter.SetBuffered(false); err != nil {
 			return errors.New("failed to write A request payload").Base(err)
+		}
+		if flow != nil {
+			if initialPayload {
+				flow.Sent()
+			} else {
+				serverWriter = flow.PayloadWriter(serverWriter)
+			}
 		}
 
 		if requestAddons.Flow == vless.XRV {
@@ -387,6 +401,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
+		if flow != nil {
+			serverReader = flow.ReplyReader(serverReader)
+		}
 		if requestAddons.Flow == vless.XRV {
 			err = encoding.XtlsRead(serverReader, clientWriter, timer, conn, trafficState, false, ctx)
 		} else {
