@@ -46,20 +46,48 @@ func NewFlowObserver(sink FlowSink) *FlowObserver {
 	return &FlowObserver{sink: sink}
 }
 
+// LastID snapshots the last allocated stream ID, or zero if disabled.
+func (o *FlowObserver) LastID() uint64 {
+	if o == nil {
+		return 0
+	}
+	return o.next.Load()
+}
+
+// FlowReservation identifies a routing decision before its outbound is
+// chosen. Its zero value disables observation for this dispatch.
+type FlowReservation struct {
+	observer *FlowObserver
+	id       uint64
+}
+
+// Reserve allocates an ID even if the route is later discarded.
+func (o *FlowObserver) Reserve() FlowReservation {
+	if o == nil {
+		return FlowReservation{}
+	}
+	return FlowReservation{observer: o, id: o.next.Add(1)}
+}
+
 type flowKey struct{}
 
 // ContextWithFlow binds observation to a single routing decision. A nested
 // dispatch must not inherit the caller's stream, even for the same tag.
 func ContextWithFlow(ctx context.Context, observer *FlowObserver, tag string) context.Context {
-	if observer == nil || ctx.Value(trackedConnectionErrorKey) != nil {
+	return observer.Reserve().Bind(ctx, tag)
+}
+
+// Bind associates the reserved ID with the actual outbound at dispatch.
+func (r FlowReservation) Bind(ctx context.Context, tag string) context.Context {
+	if r.observer == nil || ctx.Value(trackedConnectionErrorKey) != nil {
 		if ctx.Value(flowKey{}) == nil {
 			return ctx
 		}
 		return context.WithValue(ctx, flowKey{}, (*Flow)(nil))
 	}
 	return context.WithValue(ctx, flowKey{}, &Flow{
-		sink:  observer.sink,
-		id:    observer.next.Add(1),
+		sink:  r.observer.sink,
+		id:    r.id,
 		tag:   tag,
 		depth: len(OutboundsFromContext(ctx)),
 		done:  ctx.Done(),

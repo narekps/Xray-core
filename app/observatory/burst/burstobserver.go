@@ -3,6 +3,7 @@ package burst
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common"
@@ -35,25 +36,56 @@ func (o *Observer) Check(tag []string) {
 	o.hp.Check(tag)
 }
 
+// RecordMeasurement publishes a successful probe at its completion time.
+// Callers decide whether a completed probe still belongs to the active session.
+func (o *Observer) RecordMeasurement(tag string, elapsed time.Duration, at time.Time) {
+	if tag == "" || elapsed <= 0 || elapsed >= rttUnqualified || at.IsZero() || at.After(time.Now()) {
+		return
+	}
+	o.hp.access.Lock()
+	defer o.hp.access.Unlock()
+	o.hp.putResultAt(tag, elapsed, at)
+}
+
+// LastSuccess returns the most recent valid success in the same window used
+// for ranking. A zero time means no successful sample is available.
+func (o *Observer) LastSuccess(tag string) time.Time {
+	o.hp.access.Lock()
+	defer o.hp.access.Unlock()
+	r := o.hp.Results[tag]
+	if r == nil {
+		return time.Time{}
+	}
+	var latest time.Time
+	now := time.Now()
+	for _, sample := range r.rtts {
+		if sample.value > 0 && sample.value < rttUnqualified && sample.time.After(latest) && now.Sub(sample.time) <= r.validity {
+			latest = sample.time
+		}
+	}
+	return latest
+}
+
 func (o *Observer) createResult() []*observatory.OutboundStatus {
 	var result []*observatory.OutboundStatus
 	o.hp.access.Lock()
 	defer o.hp.access.Unlock()
 	for name, value := range o.hp.Results {
+		stats := value.getStatistics()
 		status := observatory.OutboundStatus{
-			Alive:           value.getStatistics().All != value.getStatistics().Fail,
-			Delay:           value.getStatistics().Average.Milliseconds(),
+			Alive:           stats.All != stats.Fail,
+			Delay:           stats.Average.Milliseconds(),
 			LastErrorReason: "",
 			OutboundTag:     name,
 			LastSeenTime:    0,
 			LastTryTime:     0,
 			HealthPing: &observatory.HealthPingMeasurementResult{
-				All:       int64(value.getStatistics().All),
-				Fail:      int64(value.getStatistics().Fail),
-				Deviation: int64(value.getStatistics().Deviation),
-				Average:   int64(value.getStatistics().Average),
-				Max:       int64(value.getStatistics().Max),
-				Min:       int64(value.getStatistics().Min),
+				All:       int64(stats.All),
+				Fail:      int64(stats.Fail),
+				Deviation: int64(stats.Deviation),
+				Average:   int64(stats.Average),
+				Max:       int64(stats.Max),
+				Min:       int64(stats.Min),
 			},
 		}
 		result = append(result, &status)

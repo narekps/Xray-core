@@ -8,6 +8,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -36,7 +37,7 @@ type Router struct {
 // Route is an implementation of routing.Route.
 type Route struct {
 	routing.Context
-	flows             *session.FlowObserver
+	flow              session.FlowReservation
 	outboundGroupTags []string
 	outboundTag       string
 	ruleTag           string
@@ -74,8 +75,8 @@ func (r *Router) SetFlowSink(balancer string, sink session.FlowSink) error {
 	return nil
 }
 
-// FlowObserver is present only on routes selected by the observed balancer.
-func (r *Route) FlowObserver() *session.FlowObserver { return r.flows }
+// FlowReservation returns the ID reserved before the balancer ran.
+func (r *Route) FlowReservation() session.FlowReservation { return r.flow }
 
 // PickRoute implements routing.Router.
 func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
@@ -88,6 +89,12 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A generation may change during selection, before the dispatcher
+	// receives this route. Reserve first so that the old decision stays old.
+	var flow session.FlowReservation
+	if r.flows != nil && rule.Balancer != nil && rule.Balancer == (*r.balancers.Load())[r.flowBalancer] && ctx.GetNetwork() == net.Network_TCP {
+		flow = r.flows.Reserve()
+	}
 	tag, err := rule.GetTag()
 	if err != nil {
 		return nil, err
@@ -95,11 +102,7 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if rule.Webhook != nil {
 		rule.Webhook.Fire(originalCtx, tag)
 	}
-	route := &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}
-	if r.flows != nil && rule.Balancer != nil && rule.Balancer == (*r.balancers.Load())[r.flowBalancer] {
-		route.flows = r.flows
-	}
-	return route, nil
+	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag, flow: flow}, nil
 }
 
 // AddRule implements routing.Router.

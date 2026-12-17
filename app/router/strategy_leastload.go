@@ -26,8 +26,11 @@ type LeastLoadStrategy struct {
 }
 
 func (l *LeastLoadStrategy) GetPrincipleTarget(strings []string) []string {
+	return nodeTags(l.pickOutbounds(strings))
+}
+
+func nodeTags(nodes []*node) []string {
 	var ret []string
-	nodes := l.pickOutbounds(strings)
 	for _, v := range nodes {
 		ret = append(ret, v.Tag)
 	}
@@ -150,12 +153,15 @@ func (s *LeastLoadStrategy) getNodes(candidates []string) []*node {
 		return make([]*node, 0)
 	}
 
-	results := observeResult.(*observatory.ObservationResult)
+	results, ok := observeResult.(*observatory.ObservationResult)
+	if !ok || results == nil {
+		return nil
+	}
 
 	var ret []*node
 
 	for _, v := range results.Status {
-		if s.shouldSelectNode(v, candidates) {
+		if v != nil && s.shouldSelectNode(v, candidates) {
 			record := &node{
 				Tag:              v.OutboundTag,
 				CountAll:         1,

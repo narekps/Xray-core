@@ -2,7 +2,8 @@ package router
 
 import (
 	"context"
-	sync "sync"
+	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common"
@@ -89,6 +90,7 @@ type Balancer struct {
 	fallbackTag string
 
 	override override
+	policy   atomic.Pointer[func(string) string]
 }
 
 // PickOutbound picks the tag of a outbound
@@ -105,7 +107,7 @@ func (b *Balancer) PickOutbound() (string, error) {
 	if o := b.override.Get(); o != "" {
 		tag = o
 	} else {
-		tag = b.strategy.PickOutbound(candidates)
+		tag = b.applyPolicy(b.strategy.PickOutbound(candidates))
 	}
 	if tag == "" {
 		if b.fallbackTag != "" {

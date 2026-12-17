@@ -234,6 +234,11 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
 	h.access.Lock()
 	defer h.access.Unlock()
+	h.putResultAt(tag, rtt, time.Now())
+}
+
+// The caller holds access. A delayed observation must not evict newer data.
+func (h *HealthPing) putResultAt(tag string, rtt time.Duration, at time.Time) {
 	if h.Results == nil {
 		h.Results = make(map[string]*HealthPingRTTS)
 	}
@@ -246,8 +251,10 @@ func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
 		validity := h.Settings.Interval * time.Duration(h.Settings.SamplingCount) * 2
 		r = NewHealthPingResult(h.Settings.SamplingCount, validity)
 		h.Results[tag] = r
+	} else if len(r.rtts) > 0 && !at.After(r.rtts[r.idx].time) {
+		return
 	}
-	r.Put(rtt)
+	r.putAt(rtt, at)
 }
 
 // Cleanup removes results of removed handlers,

@@ -2,6 +2,8 @@ package burst
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -52,6 +54,62 @@ func newHTTPClient(ctxv context.Context, dispatcher routing.Dispatcher, handler 
 	}
 }
 
+// ErrInvalidMeasurement reports a configuration or response error that
+// must not be treated as evidence that the outbound is unreachable.
+var ErrInvalidMeasurement = errors.New("invalid measurement")
+
+// MeasureTag performs one complete GET on an explicit outbound without
+// changing the ranking. A caller deadline supersedes the scheduler timeout.
+func (o *Observer) MeasureTag(ctx context.Context, tag string) (time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	h := o.hp
+	if tag == "" || o.ohm.GetHandler(tag) == nil || tagged.Dialer == nil {
+		return 0, fmt.Errorf("%w: unavailable outbound", ErrInvalidMeasurement)
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, h.Settings.Timeout)
+		defer cancel()
+	}
+	// The tagged dispatcher needs the instance context, while callers own
+	// the deadline and may cancel a redundant probe during a body read.
+	dialCtx, cancel := context.WithCancel(h.ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	req, err := http.NewRequestWithContext(dialCtx, http.MethodGet, h.Settings.Destination, nil)
+	if err != nil || req.URL.Hostname() == "" || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return 0, fmt.Errorf("%w: invalid probe destination", ErrInvalidMeasurement)
+	}
+	utils.TryDefaultHeadersWith(req.Header, "nav")
+	client := newHTTPClient(dialCtx, h.dispatcher, tag, 0)
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("%w: HTTP %d", ErrInvalidMeasurement, resp.StatusCode)
+	}
+	n, err := io.Copy(io.Discard, resp.Body)
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, fmt.Errorf("%w: empty response body", ErrInvalidMeasurement)
+	}
+	return time.Since(start), nil
+}
+
 // MeasureDelay returns the delay time of the request to dest
 func (s *pingClient) MeasureDelay(httpMethod string) (time.Duration, error) {
 	if s.httpClient == nil {
@@ -69,13 +127,13 @@ func (s *pingClient) MeasureDelay(httpMethod string) (time.Duration, error) {
 	if err != nil {
 		return rttFailed, err
 	}
+	defer resp.Body.Close()
 	if httpMethod == http.MethodGet {
 		_, err = io.Copy(io.Discard, resp.Body)
 		if err != nil {
 			return rttFailed, err
 		}
 	}
-	resp.Body.Close()
 
 	return time.Since(start), nil
 }

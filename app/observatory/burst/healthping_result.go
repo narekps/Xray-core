@@ -56,6 +56,10 @@ func (h *HealthPingRTTS) GetWithCache() *HealthPingStats {
 
 // Put puts a new rtt to the HealthPingResult
 func (h *HealthPingRTTS) Put(d time.Duration) {
+	h.putAt(d, time.Now())
+}
+
+func (h *HealthPingRTTS) putAt(d time.Duration, at time.Time) {
 	if h.rtts == nil {
 		h.rtts = make([]*pingRTT, h.cap)
 		for i := 0; i < h.cap; i++ {
@@ -64,8 +68,8 @@ func (h *HealthPingRTTS) Put(d time.Duration) {
 		h.idx = -1
 	}
 	h.idx = h.calcIndex(1)
-	now := time.Now()
-	h.rtts[h.idx].time = now
+	h.rtts[h.idx].time = at
+	h.stats = nil
 	h.rtts[h.idx].value = d
 }
 
