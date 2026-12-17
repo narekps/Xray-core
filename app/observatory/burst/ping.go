@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet/tagged"
@@ -84,7 +85,7 @@ func (o *Observer) MeasureTag(ctx context.Context, tag string) (time.Duration, e
 		return 0, fmt.Errorf("%w: invalid probe destination", ErrInvalidMeasurement)
 	}
 	utils.TryDefaultHeadersWith(req.Header, "nav")
-	client := newHTTPClient(dialCtx, h.dispatcher, tag, 0)
+	client := newHTTPClient(session.ContextWithSingleDial(dialCtx, tag), h.dispatcher, tag, 0)
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {

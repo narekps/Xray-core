@@ -15,14 +15,65 @@ import (
 	"github.com/xtls/xray-core/app/observatory/burst"
 	"github.com/xtls/xray-core/app/proxyman"
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/extension"
 	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/proxy/vless"
+	vout "github.com/xtls/xray-core/proxy/vless/outbound"
+	"github.com/xtls/xray-core/transport/internet"
 	_ "github.com/xtls/xray-core/transport/internet/tagged/taggedimpl"
 	_ "github.com/xtls/xray-core/transport/internet/tcp"
 )
+
+type failedSystemDialer struct {
+	internet.DefaultSystemDialer
+	calls atomic.Int32
+}
+
+func (d *failedSystemDialer) Dial(context.Context, net.Address, net.Destination, *internet.SocketConfig) (net.Conn, error) {
+	d.calls.Add(1)
+	return nil, io.ErrUnexpectedEOF
+}
+
+// Use the same VLESS outbound through both the tagged dispatcher and the
+// regular checker. Only explicit measurements should bypass retries.
+func TestMeasureTagVLESSAttempts(t *testing.T) {
+	endpoint := &protocol.ServerEndpoint{
+		Address: net.NewIPOrDomain(net.LocalHostIP), Port: 443,
+		User: &protocol.User{Account: serial.ToTypedMessage(&vless.Account{Id: "00000000-0000-4000-8000-000000000001"})},
+	}
+	instance, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&burst.Config{PingConfig: &burst.HealthPingConfig{
+				Destination: "http://127.0.0.1/", HttpMethod: http.MethodGet, Timeout: int64(5 * time.Second),
+			}}),
+		},
+		Outbound: []*core.OutboundHandlerConfig{
+			{Tag: "drop", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+			{Tag: "path", ProxySettings: serial.ToTypedMessage(&vout.Config{Vnext: endpoint})},
+		},
+	})
+	require.NoError(t, err)
+	defer instance.Close()
+	require.NoError(t, instance.Start())
+	d := new(failedSystemDialer)
+	internet.UseAlternativeSystemDialer(d)
+	defer internet.UseAlternativeSystemDialer(nil)
+	observer := instance.GetFeature(extension.ObservatoryType()).(*burst.Observer)
+	started := time.Now()
+	_, err = observer.MeasureTag(t.Context(), "path")
+	require.Error(t, err)
+	require.EqualValues(t, 1, d.calls.Swap(0))
+	require.Less(t, time.Since(started), time.Second)
+	observer.Check([]string{"path"})
+	require.EqualValues(t, 5, d.calls.Load())
+}
 
 // core.New initializes the process-wide dialer. The default outbound drops
 // requests, so only a tagged dispatch can reach the test server.

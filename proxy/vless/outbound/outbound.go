@@ -154,7 +154,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	rec := h.server
 	var conn stat.Connection
 
-	if h.testpre > 0 && h.reverse == nil {
+	flow := session.FlowFromContext(ctx, ob.Tag)
+	if flow != nil {
+		flow.WatchInput(ctx)
+	}
+	singleDial := session.SingleDialFromContext(ctx)
+	if !singleDial && h.testpre > 0 && h.reverse == nil {
 		h.initpre.Do(func() {
 			h.preConns = make(chan *ConnExpire)
 			for range h.testpre { // TODO: randomize
@@ -177,7 +182,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			connTime := <-h.preConns
 			if connTime == nil {
 				// Closing the pool cancels the wait even if the caller is still live.
-				if flow := session.FlowFromContext(ctx, ob.Tag); flow != nil {
+				if flow != nil {
 					flow.Finish(context.Canceled)
 				}
 				return errors.New("closed handler")
@@ -191,14 +196,22 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	if conn == nil {
-		if err := retry.ExponentialBackoff(5, 200).On(func() error {
+		attempts := 5
+		if singleDial {
+			attempts = 1
+		}
+		var firstFailure time.Time
+		if err := retry.ExponentialBackoff(attempts, 200).On(func() error {
 			var err error
 			conn, err = dialer.Dial(ctx, rec.Destination)
-			if err != nil {
-				return err
+			if err != nil && flow != nil && firstFailure.IsZero() {
+				firstFailure = time.Now()
 			}
-			return nil
+			return err
 		}); err != nil {
+			if flow != nil {
+				flow.DialExhausted(firstFailure)
+			}
 			return errors.New("failed to find an available destination").Base(err)
 		}
 	}
@@ -301,7 +314,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
 
-	flow := session.FlowFromContext(ctx, ob.Tag)
 	clientReader := link.Reader // .(*pipe.Reader)
 	clientWriter := link.Writer // .(*pipe.Writer)
 	trafficState := proxy.NewTrafficState(account.ID.Bytes())

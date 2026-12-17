@@ -303,6 +303,7 @@ func TestAutoFlowDialFailure(t *testing.T) {
 		t.Run(network.String(), func(t *testing.T) {
 			log := new(flowLog)
 			d := flowDispatcher(t, 0, log)
+			start := time.Now()
 			link, err := d.Dispatch(t.Context(), xnet.Destination{Network: network, Address: xnet.LocalHostIP, Port: 80})
 			require.NoError(t, err)
 			_, err = link.Reader.ReadMultiBuffer()
@@ -312,6 +313,9 @@ func TestAutoFlowDialFailure(t *testing.T) {
 			}, time.Second, time.Millisecond)
 			if network == xnet.Network_TCP {
 				log.check(t, session.FlowFailed)
+				e := log.events[0]
+				require.False(t, e.FirstDialFailure.Before(start))
+				require.GreaterOrEqual(t, e.At.Sub(e.FirstDialFailure), 1900*time.Millisecond)
 			} else {
 				log.check(t)
 			}

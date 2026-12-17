@@ -20,6 +20,9 @@ const (
 	FlowFailed
 	FlowFirstReply
 	FlowCanceled
+	// FlowQueued marks payload accepted by the inbound, possibly before
+	// dialing completes. FlowSent still requires a successful flush.
+	FlowQueued
 )
 
 // FlowEvent intentionally contains no endpoint or payload information.
@@ -28,6 +31,8 @@ type FlowEvent struct {
 	Tag  string
 	Kind FlowKind
 	At   time.Time
+	// FirstDialFailure is set only on a failure after exhausting dial retries.
+	FirstDialFailure time.Time
 }
 
 // FlowSink must return promptly. Different streams can call it concurrently.
@@ -112,12 +117,56 @@ type Flow struct {
 	depth int
 	done  <-chan struct{}
 
-	mu                      sync.Mutex
-	sent, replied, finished bool
+	mu                              sync.Mutex
+	queued, sent, replied, finished bool
+	firstDialFailure                time.Time
+	ready, aborted                  <-chan struct{}
+	stop                            chan struct{}
+}
+
+// WatchInput runs once before dialing an observed TCP stream. Wait for a
+// reset or cancellation independently of a potentially blocked dial.
+func (f *Flow) WatchInput(ctx context.Context) {
+	in := InboundFromContext(ctx)
+	if f.depth != 1 || in == nil || in.FlowInput == nil {
+		return
+	}
+	f.ready, f.aborted = in.FlowInput.FlowSignals()
+	f.stop = make(chan struct{})
+	go func() {
+		ready := f.ready
+		for {
+			select {
+			case <-ready:
+				f.record(FlowQueued)
+				ready = nil
+			case <-f.done:
+				f.record(FlowCanceled)
+				return
+			case <-f.aborted:
+				f.record(FlowCanceled)
+				return
+			case <-f.stop:
+				return
+			}
+		}
+	}()
+}
+
+// DialExhausted annotates the handler's final failure without reporting
+// individual attempts or a transient error followed by a successful dial.
+func (f *Flow) DialExhausted(first time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.firstDialFailure = first
 }
 
 func (f *Flow) emit(kind FlowKind) {
-	f.sink.OnFlow(FlowEvent{ID: f.id, Tag: f.tag, Kind: kind, At: time.Now()})
+	e := FlowEvent{ID: f.id, Tag: f.tag, Kind: kind, At: time.Now()}
+	if kind == FlowFailed {
+		e.FirstDialFailure = f.firstDialFailure
+	}
+	f.sink.OnFlow(e)
 }
 
 func (f *Flow) record(kind FlowKind) {
@@ -129,15 +178,28 @@ func (f *Flow) record(kind FlowKind) {
 	select {
 	case <-f.done:
 		kind = FlowCanceled
+	case <-f.aborted:
+		kind = FlowCanceled
 	default:
 	}
-	switch kind {
-	case flowEOF:
-		if !f.sent {
-			f.finished = true
-			return
+	// A flush or failure may win the race with the input watcher.
+	if !f.queued && !f.sent && kind != FlowCanceled {
+		select {
+		case <-f.ready:
+			f.queued = true
+			f.emit(FlowQueued)
+		default:
 		}
-		kind = FlowFailed
+	}
+	switch kind {
+	case FlowQueued:
+		return
+	case flowEOF:
+		if f.sent {
+			kind = FlowFailed
+		} else if f.queued {
+			kind = FlowCanceled
+		}
 	case FlowSent:
 		if f.sent {
 			return
@@ -155,6 +217,12 @@ func (f *Flow) record(kind FlowKind) {
 		}
 	}
 	f.finished = true
+	if f.stop != nil {
+		close(f.stop)
+	}
+	if kind == flowEOF || (f.ready != nil && !f.queued && !f.sent) {
+		return
+	}
 	f.emit(kind)
 }
 

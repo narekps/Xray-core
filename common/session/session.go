@@ -49,6 +49,10 @@ type Inbound struct {
 	User *protocol.MemoryUser
 	// VlessRoute is the user-sent VLESS UUID's 7th<<8 | 8th bytes.
 	VlessRoute net.Port
+	// FlowInput optionally reports accepted TCP payload and local cancellation.
+	FlowInput interface {
+		FlowSignals() (queued, canceled <-chan struct{})
+	}
 	// Used by splice copy. Conn is actually internet.Connection. May be nil.
 	Conn net.Conn
 	// Used by splice copy. Timer of the inbound buf copier. May be nil.

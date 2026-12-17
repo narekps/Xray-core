@@ -231,6 +231,9 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 		},
 	}
 
+	if tcp, ok := conn.(*tcpConn); ok {
+		inbound.FlowInput = tcp
+	}
 	ctx = session.ContextWithInbound(ctx, &inbound)
 	ctx = session.ContextWithContent(ctx, &session.Content{
 		SniffingRequest: t.sniffingRequest,

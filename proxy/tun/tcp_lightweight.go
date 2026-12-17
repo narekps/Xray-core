@@ -160,6 +160,9 @@ type tcpConn struct {
 	rcvQueue      buf.MultiBuffer
 	rcvLen        int32
 	rcvFin        bool
+	// Remember input even if sniffing drained it before route selection.
+	receivedPayload          bool
+	flowQueued, flowCanceled chan struct{}
 	// rcvEnd is where what the system sends ends, if rcvEnds: its FIN came with a segment that waits in rcvHeld
 	rcvEnd  uint32
 	rcvEnds bool
@@ -752,6 +755,23 @@ func (c *tcpConn) space() uint32 {
 	return min(window-sent, c.cwnd-flight)
 }
 
+// FlowSignals subscribes only on observed streams. Closing channels never
+// calls a consumer under the TCP lock. A FIN alone permits a later reply.
+func (c *tcpConn) FlowSignals() (queued, canceled <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.flowQueued == nil {
+		c.flowQueued, c.flowCanceled = make(chan struct{}), make(chan struct{})
+		if c.receivedPayload {
+			close(c.flowQueued)
+		}
+		if c.err != nil || c.closed {
+			close(c.flowCanceled)
+		}
+	}
+	return c.flowQueued, c.flowCanceled
+}
+
 // receive takes the payload of a segment. c.mu is held
 func (c *tcpConn) receive(s segment) {
 	// what is large, the next and all taken stays in the buffers that it was read into
@@ -817,6 +837,12 @@ func (c *tcpConn) receive(s segment) {
 		}
 		h.data.Release()
 		c.rcvHeld = c.rcvHeld[1:]
+	}
+	if !c.receivedPayload && c.rcvLen > 0 {
+		c.receivedPayload = true
+		if c.flowQueued != nil {
+			close(c.flowQueued)
+		}
 	}
 	if fin = fin || c.rcvEnds && c.rcvNxt == c.rcvEnd; fin {
 		c.rcvFin = true
@@ -1043,6 +1069,9 @@ func (c *tcpConn) abort(err error) {
 		return
 	}
 	c.err = err
+	if !c.closed && c.flowCanceled != nil {
+		close(c.flowCanceled)
+	}
 	if c.timer != nil {
 		c.timer.Stop()
 	}
@@ -1222,6 +1251,9 @@ func (c *tcpConn) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.err == nil && c.flowCanceled != nil {
+		close(c.flowCanceled)
+	}
 	unread := c.rcvLen > 0
 	c.rcvQueue, c.rcvLen = buf.ReleaseMulti(c.rcvQueue), 0
 	if c.err != nil {

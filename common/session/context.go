@@ -30,6 +30,24 @@ const (
 	streamSettingsKey ctx.SessionKey = 13
 )
 
+type singleDialKey struct{}
+
+// ContextWithSingleDial requests one dial for an explicit outbound check.
+func ContextWithSingleDial(ctx context.Context, tag string) context.Context {
+	return context.WithValue(ctx, singleDialKey{}, tag)
+}
+
+// SingleDialFromContext excludes other tags and nested dialer proxies.
+func SingleDialFromContext(ctx context.Context) bool {
+	tag, ok := ctx.Value(singleDialKey{}).(string)
+	if !ok || tag == "" {
+		return false
+	}
+	obs := OutboundsFromContext(ctx)
+	return len(obs) == 1 && obs[0].Tag == tag && obs[0].Target.Network == net.Network_TCP &&
+		obs[0].Target.Address != net.DomainAddress("v1.mux.cool")
+}
+
 func ContextWithInbound(ctx context.Context, inbound *Inbound) context.Context {
 	return context.WithValue(ctx, inboundSessionKey, inbound)
 }
