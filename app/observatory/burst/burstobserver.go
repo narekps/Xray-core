@@ -42,13 +42,11 @@ func (o *Observer) RecordMeasurement(tag string, elapsed time.Duration, at time.
 	if tag == "" || elapsed <= 0 || elapsed >= rttUnqualified || at.IsZero() || at.After(time.Now()) {
 		return
 	}
-	o.hp.access.Lock()
-	defer o.hp.access.Unlock()
-	o.hp.putResultAt(tag, elapsed, at)
+	o.hp.putResult(tag, pingRTT{time: at, value: elapsed, successAt: at})
 }
 
-// LastSuccess returns the most recent valid success in the same window used
-// for ranking. A zero time means no successful sample is available.
+// LastSuccess returns the latest verified GET or explicit measurement in
+// the ranking window. A ranking RTT alone does not establish success.
 func (o *Observer) LastSuccess(tag string) time.Time {
 	o.hp.access.Lock()
 	defer o.hp.access.Unlock()
@@ -59,8 +57,8 @@ func (o *Observer) LastSuccess(tag string) time.Time {
 	var latest time.Time
 	now := time.Now()
 	for _, sample := range r.rtts {
-		if sample.value > 0 && sample.value < rttUnqualified && sample.time.After(latest) && now.Sub(sample.time) <= r.validity {
-			latest = sample.time
+		if sample.successAt.After(latest) && now.Sub(sample.successAt) <= r.validity {
+			latest = sample.successAt
 		}
 	}
 	return latest

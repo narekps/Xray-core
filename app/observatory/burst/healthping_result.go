@@ -27,8 +27,9 @@ type HealthPingRTTS struct {
 }
 
 type pingRTT struct {
-	time  time.Time
-	value time.Duration
+	time      time.Time
+	value     time.Duration
+	successAt time.Time // Completion of a verified probe, independent of ranking insertion time.
 }
 
 // NewHealthPingResult returns a *HealthPingResult with specified capacity
@@ -56,10 +57,10 @@ func (h *HealthPingRTTS) GetWithCache() *HealthPingStats {
 
 // Put puts a new rtt to the HealthPingResult
 func (h *HealthPingRTTS) Put(d time.Duration) {
-	h.putAt(d, time.Now())
+	h.put(pingRTT{time: time.Now(), value: d})
 }
 
-func (h *HealthPingRTTS) putAt(d time.Duration, at time.Time) {
+func (h *HealthPingRTTS) put(sample pingRTT) {
 	if h.rtts == nil {
 		h.rtts = make([]*pingRTT, h.cap)
 		for i := 0; i < h.cap; i++ {
@@ -68,9 +69,8 @@ func (h *HealthPingRTTS) putAt(d time.Duration, at time.Time) {
 		h.idx = -1
 	}
 	h.idx = h.calcIndex(1)
-	h.rtts[h.idx].time = at
+	*h.rtts[h.idx] = sample
 	h.stats = nil
-	h.rtts[h.idx].value = d
 }
 
 func (h *HealthPingRTTS) calcIndex(step int) int {

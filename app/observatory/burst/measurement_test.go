@@ -77,6 +77,112 @@ func TestMeasureTagVLESSAttempts(t *testing.T) {
 
 // core.New initializes the process-wide dialer. The default outbound drops
 // requests, so only a tagged dispatch can reach the test server.
+func newTestObserver(t *testing.T, url, method string, count int32) *burst.Observer {
+	t.Helper()
+	instance, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&burst.Config{PingConfig: &burst.HealthPingConfig{
+				Destination: url, SamplingCount: count, Timeout: int64(3 * time.Second), HttpMethod: method,
+			}}),
+		},
+		Outbound: []*core.OutboundHandlerConfig{
+			{Tag: "drop", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+			{Tag: "B", ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { instance.Close() })
+	require.NoError(t, instance.Start())
+	return instance.GetFeature(extension.ObservatoryType()).(*burst.Observer)
+}
+
+func TestLastSuccessRequiresCompleteGET(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		status int
+		body   string
+	}{
+		{"rate limit", http.MethodGet, http.StatusTooManyRequests, "busy"},
+		{"unavailable", http.MethodGet, http.StatusServiceUnavailable, "down"},
+		{"redirect", http.MethodGet, http.StatusFound, "redirect"},
+		{"empty", http.MethodGet, http.StatusOK, ""},
+		{"no content", http.MethodGet, http.StatusNoContent, ""},
+		{"head", http.MethodHead, http.StatusOK, "ok"},
+		{"truncated", http.MethodGet, http.StatusOK, "short"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/other" {
+					io.WriteString(w, "ok")
+					return
+				}
+				if tc.status == http.StatusFound {
+					w.Header().Set("Location", "/other")
+				}
+				if tc.name == "truncated" {
+					w.Header().Set("Content-Length", "1024")
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			o := newTestObserver(t, server.URL, tc.method, 2)
+			at := time.Now().Add(-time.Second)
+			o.RecordMeasurement("B", time.Millisecond, at)
+			o.Check([]string{"B"})
+			result, err := o.GetObservation(t.Context())
+			require.NoError(t, err)
+			stats := result.(*observatory.ObservationResult).Status[0].HealthPing
+			require.EqualValues(t, 2, stats.All)
+			if tc.name == "truncated" {
+				require.EqualValues(t, 1, stats.Fail)
+			} else {
+				require.Zero(t, stats.Fail)
+			}
+			require.Equal(t, at, o.LastSuccess("B"))
+			o.Check([]string{"B"})
+			require.Zero(t, o.LastSuccess("B"))
+		})
+	}
+}
+
+func TestLastSuccessDuringScheduledGET(t *testing.T) {
+	half, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "2")
+		io.WriteString(w, "o")
+		w.(http.Flusher).Flush()
+		close(half)
+		select {
+		case <-release:
+			io.WriteString(w, "k")
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	o := newTestObserver(t, server.URL, http.MethodGet, 1)
+	done := make(chan struct{})
+	go func() {
+		o.Check([]string{"B"})
+		close(done)
+	}()
+	select {
+	case <-half:
+	case <-done:
+		t.Fatal("scheduled GET did not reach the server")
+	}
+	before := time.Now()
+	o.RecordMeasurement("B", time.Millisecond, before)
+	pending := o.LastSuccess("B")
+	close(release)
+	<-done
+	require.Equal(t, before, pending)
+	require.True(t, o.LastSuccess("B").After(before))
+}
+
 func TestMeasureTag(t *testing.T) {
 	var mode atomic.Value
 	mode.Store("success")
@@ -109,27 +215,11 @@ func TestMeasureTag(t *testing.T) {
 	}))
 	defer server.Close()
 	defer close(release)
-	instance, err := core.New(&core.Config{
-		App: []*serial.TypedMessage{
-			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
-			serial.ToTypedMessage(&dispatcher.Config{}),
-			serial.ToTypedMessage(&burst.Config{PingConfig: &burst.HealthPingConfig{
-				Destination: server.URL, SamplingCount: 1, Timeout: int64(3 * time.Second), HttpMethod: http.MethodGet,
-			}}),
-		},
-		Outbound: []*core.OutboundHandlerConfig{
-			{Tag: "drop", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
-			{Tag: "B", ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
-		},
-	})
-	require.NoError(t, err)
-	defer instance.Close()
-	require.NoError(t, instance.Start())
-	o := instance.GetFeature(extension.ObservatoryType()).(*burst.Observer)
+	o := newTestObserver(t, server.URL, http.MethodGet, 1)
 
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = o.MeasureTag(canceled, "B")
+	_, err := o.MeasureTag(canceled, "B")
 	require.ErrorIs(t, err, context.Canceled)
 
 	elapsed, err := o.MeasureTag(t.Context(), "B")

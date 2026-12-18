@@ -156,7 +156,7 @@ func (h *HealthPing) Check(tags []string) error {
 
 type rtt struct {
 	handler string
-	value   time.Duration
+	sample  pingRTT
 }
 
 // doCheck performs the 'rounds' amount checks in given 'duration'. You should make
@@ -185,20 +185,14 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 			}
 			timers = append(timers, time.AfterFunc(delay, func() {
 				errors.LogDebug(h.ctx, "checking ", handler)
-				delay, err := client.MeasureDelay(h.Settings.HttpMethod)
+				sample, err := client.MeasureDelay(h.Settings.HttpMethod)
 				if err == nil {
-					ch <- &rtt{
-						handler: handler,
-						value:   delay,
-					}
+					ch <- &rtt{handler: handler, sample: sample}
 					return
 				}
 				if !h.checkConnectivity() {
 					errors.LogWarning(h.ctx, "network is down")
-					ch <- &rtt{
-						handler: handler,
-						value:   0,
-					}
+					ch <- &rtt{handler: handler}
 					return
 				}
 				errors.LogWarning(h.ctx, fmt.Sprintf(
@@ -207,19 +201,16 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 					handler,
 					err,
 				))
-				ch <- &rtt{
-					handler: handler,
-					value:   rttFailed,
-				}
+				ch <- &rtt{handler: handler, sample: sample}
 			}))
 		}
 	}
 	for i := 0; i < count; i++ {
 		select {
 		case rtt := <-ch:
-			if rtt.value > 0 {
+			if rtt.sample.value > 0 {
 				// should not put results when network is down
-				h.PutResult(rtt.handler, rtt.value)
+				h.putResult(rtt.handler, rtt.sample)
 			}
 		case <-ctx.Done():
 			for _, timer := range timers {
@@ -232,13 +223,17 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 
 // PutResult put a ping rtt to results
 func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
-	h.access.Lock()
-	defer h.access.Unlock()
-	h.putResultAt(tag, rtt, time.Now())
+	h.putResult(tag, pingRTT{value: rtt})
 }
 
-// The caller holds access. A delayed observation must not evict newer data.
-func (h *HealthPing) putResultAt(tag string, rtt time.Duration, at time.Time) {
+// A delayed observation must not evict newer data.
+func (h *HealthPing) putResult(tag string, sample pingRTT) {
+	h.access.Lock()
+	defer h.access.Unlock()
+	// Preserve insertion order for scheduled RTTs used by the balancer.
+	if sample.time.IsZero() {
+		sample.time = time.Now()
+	}
 	if h.Results == nil {
 		h.Results = make(map[string]*HealthPingRTTS)
 	}
@@ -251,10 +246,10 @@ func (h *HealthPing) putResultAt(tag string, rtt time.Duration, at time.Time) {
 		validity := h.Settings.Interval * time.Duration(h.Settings.SamplingCount) * 2
 		r = NewHealthPingResult(h.Settings.SamplingCount, validity)
 		h.Results[tag] = r
-	} else if len(r.rtts) > 0 && !at.After(r.rtts[r.idx].time) {
+	} else if len(r.rtts) > 0 && !sample.time.After(r.rtts[r.idx].time) {
 		return
 	}
-	r.putAt(rtt, at)
+	r.put(sample)
 }
 
 // Cleanup removes results of removed handlers,

@@ -111,30 +111,36 @@ func (o *Observer) MeasureTag(ctx context.Context, tag string) (time.Duration, e
 	return time.Since(start), nil
 }
 
-// MeasureDelay returns the delay time of the request to dest
-func (s *pingClient) MeasureDelay(httpMethod string) (time.Duration, error) {
+// MeasureDelay preserves the ranking RTT for any completed response. Only
+// a complete, non-empty GET with status 200 also confirms reachability.
+func (s *pingClient) MeasureDelay(httpMethod string) (pingRTT, error) {
 	if s.httpClient == nil {
 		panic("pingClient not initialized")
 	}
 
 	req, err := http.NewRequest(httpMethod, s.destination, nil)
 	if err != nil {
-		return rttFailed, err
+		return pingRTT{value: rttFailed}, err
 	}
 	utils.TryDefaultHeadersWith(req.Header, "nav")
 
 	start := time.Now()
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return rttFailed, err
+		return pingRTT{value: rttFailed}, err
 	}
 	defer resp.Body.Close()
+	var successAt time.Time
 	if httpMethod == http.MethodGet {
-		_, err = io.Copy(io.Discard, resp.Body)
+		n, err := io.Copy(io.Discard, resp.Body)
 		if err != nil {
-			return rttFailed, err
+			return pingRTT{value: rttFailed}, err
+		}
+		if resp.StatusCode == http.StatusOK && n > 0 {
+			// Queueing or lock contention must not make an old probe look fresh.
+			successAt = time.Now()
 		}
 	}
 
-	return time.Since(start), nil
+	return pingRTT{value: time.Since(start), successAt: successAt}, nil
 }
