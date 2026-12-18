@@ -152,6 +152,146 @@ func (h failingFlowHandler) Dispatch(ctx context.Context, _ *transport.Link) {
 	}
 }
 
+func TestFlowSelectionPolicy(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	selector := mocks.NewOutboundHandlerSelector(ctrl)
+	selector.EXPECT().Select([]string{"path"}).Return([]string{"path", "path-2"}).AnyTimes()
+	r := new(router.Router)
+	cfg := &router.Config{
+		BalancingRule: []*router.BalancingRule{{Tag: "pool", OutboundSelector: []string{"path"}}},
+		Rule:          []*router.RoutingRule{{Networks: []net.Network{net.Network_TCP, net.Network_UDP}, TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "pool"}}},
+	}
+	require.NoError(t, r.Init(t.Context(), cfg, nil, &mockOutboundManager{HandlerSelector: selector}, nil))
+	t.Cleanup(func() { r.Close() })
+	events := make(flowEvents, 4)
+	require.NoError(t, r.SetFlowSink("pool", events))
+	require.NoError(t, r.Start())
+	require.Error(t, r.SetFlowSelectionPolicy("missing", nil))
+	var observed, unobserved int
+	require.NoError(t, r.SetFlowSelectionPolicy("pool", func(_ string, flows *session.FlowObserver) (string, session.FlowReservation) {
+		if flows == nil {
+			unobserved++
+		} else {
+			observed++
+			require.Equal(t, uint64(0), flows.LastID(), "an undecided route must not own an ID")
+		}
+		return "path-2", flows.Reserve()
+	}))
+	pick := func(dest net.Destination, expected string) *session.Flow {
+		t.Helper()
+		route, err := r.PickRoute(&routing_session.Context{Outbound: &session.Outbound{Target: dest}})
+		require.NoError(t, err)
+		require.Equal(t, expected, route.GetOutboundTag())
+		ctx := route.(*router.Route).FlowReservation().Bind(t.Context(), expected)
+		return session.FlowFromContext(ctx, expected)
+	}
+	require.Nil(t, pick(net.UDPDestination(net.LocalHostIP, 53), "path-2"))
+	require.Zero(t, r.FlowWatermark())
+	tcp := net.TCPDestination(net.LocalHostIP, 80)
+	old := pick(tcp, "path-2")
+	require.NotNil(t, old)
+	cutoff := r.FlowWatermark()
+	require.Equal(t, uint64(1), cutoff)
+	require.NoError(t, r.SetOverrideTarget("pool", "path"))
+	manual := pick(tcp, "path")
+	require.Nil(t, manual)
+	require.Equal(t, 1, observed)
+	require.Equal(t, 1, unobserved)
+	require.Equal(t, uint64(2), r.FlowWatermark())
+	require.NoError(t, r.SetOverrideTarget("pool", ""))
+	require.NoError(t, r.SetFlowSelectionPolicy("pool", nil))
+	require.NoError(t, r.SetSelectionPolicy("pool", func(string) string { return "path" }))
+	fresh := pick(tcp, "path")
+	require.NotNil(t, fresh)
+	fresh.Finish(io.ErrUnexpectedEOF)
+	old.Finish(io.ErrUnexpectedEOF)
+	require.Len(t, events, 2)
+	require.Equal(t, cutoff+2, (<-events).ID)
+	require.Equal(t, cutoff, (<-events).ID)
+}
+
+func TestFlowSelectionDispatch(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"native", "manual", "override", "same tag override", "override during validation", "removed", "empty selector", "selector error", "detached", "declined", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			r := new(router.Router)
+			selector := mocks.NewOutboundHandlerSelector(ctrl)
+			if mode != "selector error" {
+				selector.EXPECT().Select([]string{"path"}).Return([]string{"path"})
+			}
+			switch mode {
+			case "removed":
+				selector.EXPECT().Select([]string{"path"}).Return([]string{"path", "other"})
+			case "empty selector":
+				selector.EXPECT().Select([]string{"path"}).Return(nil)
+			case "override during validation":
+				selector.EXPECT().Select([]string{"path"}).DoAndReturn(func([]string) []string {
+					require.NoError(t, r.SetOverrideTarget("pool", "path"))
+					return []string{"path", "path-2"}
+				})
+			}
+			manager := mocks.NewOutboundManager(ctrl)
+			manager.EXPECT().GetHandler("path").Return(failingFlowHandler{})
+			cfg := &router.Config{
+				BalancingRule: []*router.BalancingRule{{Tag: "pool", OutboundSelector: []string{"path"}}},
+				Rule:          []*router.RoutingRule{{Networks: []net.Network{net.Network_TCP}, TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "pool"}}},
+			}
+			var handlers outbound.Manager = &mockOutboundManager{Manager: manager, HandlerSelector: selector}
+			ctx := t.Context()
+			if mode == "selector error" {
+				// A manager without HandlerSelector forces the configured fallback.
+				handlers = manager
+				cfg.BalancingRule[0].FallbackTag = "path"
+				ctx = context.WithValue(ctx, core.XrayKey(1), new(core.Instance))
+			}
+			require.NoError(t, r.Init(ctx, cfg, nil, handlers, nil))
+			t.Cleanup(func() { r.Close() })
+			events := make(flowEvents, 2)
+			require.NoError(t, r.SetFlowSink("pool", events))
+			require.NoError(t, r.SetFlowSelectionPolicy("pool", func(native string, flows *session.FlowObserver) (string, session.FlowReservation) {
+				flow := flows.Reserve()
+				switch mode {
+				case "native":
+					return native, flow
+				case "override", "same tag override":
+					require.NoError(t, r.SetOverrideTarget("pool", "path"))
+					if mode == "same tag override" {
+						return native, flow
+					}
+				case "detached":
+					require.NoError(t, r.SetFlowSelectionPolicy("pool", nil))
+					return native, flow
+				case "declined":
+					return "", flow
+				case "manual", "legacy", "selector error":
+					t.Fatal("unexpected policy invocation")
+				}
+				return "path-2", flow
+			}))
+			if mode == "manual" || mode == "legacy" {
+				require.NoError(t, r.SetOverrideTarget("pool", "path"))
+			}
+			if mode == "legacy" {
+				require.NoError(t, r.SetSelectionPolicy("pool", func(s string) string { return s }))
+			}
+			require.NoError(t, r.Start())
+			d := new(dispatcher.DefaultDispatcher)
+			require.NoError(t, d.Init(nil, manager, r, nil, nil))
+			require.NoError(t, d.DispatchLink(t.Context(), net.TCPDestination(net.LocalHostIP, 80), &transport.Link{}))
+			require.Equal(t, uint64(1), r.FlowWatermark())
+			if mode == "native" || mode == "legacy" {
+				require.Len(t, events, 1)
+				require.Equal(t, "path", (<-events).Tag)
+			} else {
+				require.Empty(t, events, "the dispatcher observed an unconfirmed or manual path")
+			}
+		})
+	}
+}
+
 func TestFlowWatermark(t *testing.T) {
 	t.Parallel()
 	ctrl := gomock.NewController(t)

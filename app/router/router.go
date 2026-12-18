@@ -75,7 +75,7 @@ func (r *Router) SetFlowSink(balancer string, sink session.FlowSink) error {
 	return nil
 }
 
-// FlowReservation returns the ID reserved before the balancer ran.
+// FlowReservation returns the stream reserved for this routing decision.
 func (r *Route) FlowReservation() session.FlowReservation { return r.flow }
 
 // PickRoute implements routing.Router.
@@ -89,13 +89,13 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A generation may change during selection, before the dispatcher
-	// receives this route. Reserve first so that the old decision stays old.
+	var tag string
 	var flow session.FlowReservation
 	if r.flows != nil && rule.Balancer != nil && rule.Balancer == (*r.balancers.Load())[r.flowBalancer] && ctx.GetNetwork() == net.Network_TCP {
-		flow = r.flows.Reserve()
+		tag, flow, err = rule.Balancer.pickOutbound(r.flows)
+	} else {
+		tag, err = rule.GetTag()
 	}
-	tag, err := rule.GetTag()
 	if err != nil {
 		return nil, err
 	}

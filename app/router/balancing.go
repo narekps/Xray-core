@@ -8,6 +8,7 @@ import (
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/extension"
 	"github.com/xtls/xray-core/features/outbound"
@@ -90,34 +91,65 @@ type Balancer struct {
 	fallbackTag string
 
 	override override
-	policy   atomic.Pointer[func(string) string]
+	policy   atomic.Pointer[selectionPolicy]
 }
 
 // PickOutbound picks the tag of a outbound
 func (b *Balancer) PickOutbound() (string, error) {
+	tag, _, err := b.pickOutbound(nil)
+	return tag, err
+}
+
+func (b *Balancer) pickOutbound(flows *session.FlowObserver) (string, session.FlowReservation, error) {
+	policy := b.policy.Load()
+	var flow session.FlowReservation
+	// Legacy selection records the stream before the strategy runs.
+	withFlow := policy != nil && policy.pickFlow != nil
+	if !withFlow {
+		flow = flows.Reserve()
+	}
 	candidates, err := b.SelectOutbounds()
+	var tag string
+	if err == nil {
+		tag = b.override.Get()
+	}
+	if withFlow && (err != nil || tag != "") {
+		// Keep the watermark monotonic without observing bypass traffic.
+		flows.Reserve()
+	}
 	if err != nil {
 		if b.fallbackTag != "" {
 			errors.LogInfo(context.Background(), "fallback to [", b.fallbackTag, "], due to error: ", err)
-			return b.fallbackTag, nil
+			return b.fallbackTag, flow, nil
 		}
-		return "", err
+		return "", flow, err
 	}
-	var tag string
-	if o := b.override.Get(); o != "" {
-		tag = o
-	} else {
-		tag = b.applyPolicy(b.strategy.PickOutbound(candidates))
+	if tag == "" {
+		native := b.strategy.PickOutbound(candidates)
+		tag = native
+		if policy != nil {
+			if withFlow {
+				tag, flow = policy.pickFlow(native, flows)
+			} else {
+				tag = policy.pick(native)
+			}
+			var accepted bool
+			tag, accepted = b.validateSelection(policy, native, tag)
+			if withFlow && !accepted {
+				// A reservation belongs exclusively to the policy's decision.
+				flow = session.FlowReservation{}
+			}
+		}
 	}
 	if tag == "" {
 		if b.fallbackTag != "" {
 			errors.LogInfo(context.Background(), "fallback to [", b.fallbackTag, "], due to empty tag returned")
-			return b.fallbackTag, nil
+			return b.fallbackTag, flow, nil
 		}
 		// will use default handler
-		return "", errors.New("balancing strategy returns empty tag")
+		return "", flow, errors.New("balancing strategy returns empty tag")
 	}
-	return tag, nil
+	return tag, flow, nil
 }
 
 func (b *Balancer) InjectContext(ctx context.Context) {
